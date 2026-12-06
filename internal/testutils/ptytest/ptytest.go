@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func (c *Console) RequireSuccessfulExit(t *testing.T) {
 	c.RequireExitCode(t, 0)
 }
 
-// RequireExitCode waits for command exit and requires the expected non-zero exit code.
+// RequireExitCode waits for command exit and checks the expected exit code.
 func (c *Console) RequireExitCode(t *testing.T, expectedExitCode int) {
 	t.Helper()
 
@@ -203,6 +204,7 @@ type Console struct {
 	snapshots    []string // terminal screen snapshots captured at WaitFor points
 	startedAt    time.Time
 	exitedAt     time.Time
+	processState atomic.Pointer[os.ProcessState]
 
 	// spawnSelfSIGINT records the test process's own SIGINT disposition at the
 	// moment this command was spawned. A spawned process inherits SIG_IGN for
@@ -409,6 +411,7 @@ func Start(t *testing.T, name string, args []string, opts ...Option) *Console {
 		c.mu.Lock()
 		c.exitedAt = time.Now()
 		c.mu.Unlock()
+		c.processState.Store(cmd.ProcessState)
 		c.done <- err
 	}()
 
@@ -543,11 +546,11 @@ func (c *Console) processExitSummary() string {
 	}
 
 	// If the wait result is not ready yet, fall back to ProcessState if present.
-	if c.cmd != nil && c.cmd.ProcessState != nil {
-		if ws, ok := c.cmd.ProcessState.Sys().(syscall.WaitStatus); ok {
+	if processState := c.processState.Load(); processState != nil {
+		if ws, ok := processState.Sys().(syscall.WaitStatus); ok {
 			return fmt.Sprintf("%s, runtime=%s", waitStatusDetails(ws), runtime)
 		}
-		return fmt.Sprintf("process state available (code=%d), runtime=%s", c.cmd.ProcessState.ExitCode(), runtime)
+		return fmt.Sprintf("process state available (code=%d), runtime=%s", processState.ExitCode(), runtime)
 	}
 
 	return fmt.Sprintf("still running (no exit observed), runtime=%s", runtime)
@@ -601,6 +604,40 @@ func (c *Console) SendLine(t *testing.T, s string) {
 	require.NoError(t, err, "ptytest: SendLine failed")
 }
 
+// WaitForEchoOff waits until terminal echo is disabled before sending a secret.
+// A password label may be printed before the reader changes the terminal mode.
+func (c *Console) WaitForEchoOff(t *testing.T) {
+	t.Helper()
+
+	deadline := time.Now().Add(c.opts.timeout)
+	for {
+		select {
+		case exitErr := <-c.done:
+			// Preserve the result for WaitForExit and Close. Do not wait for
+			// copyDone: a descendant may still have the PTY open.
+			c.done <- exitErr
+			content, rawSinceLastMatch := c.diagnosticContent()
+			require.FailNow(t,
+				fmt.Sprintf("ptytest: command exited while waiting for terminal echo to be disabled: %v", exitErr),
+				c.formatDiagnostics(content, rawSinceLastMatch))
+		default:
+		}
+
+		if tio, err := unix.IoctlGetTermios(int(c.ptmx.Fd()), unix.TCGETS); err == nil && tio.Lflag&unix.ECHO == 0 {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			content, rawSinceLastMatch := c.diagnosticContent()
+			require.FailNow(t,
+				fmt.Sprintf("ptytest: terminal echo is still enabled after %s", c.opts.timeout),
+				c.formatDiagnostics(content, rawSinceLastMatch))
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // SendKey sends a single control byte to the PTY.
 func (c *Console) SendKey(t *testing.T, key byte) {
 	t.Helper()
@@ -625,17 +662,21 @@ func (c *Console) SendKey(t *testing.T, key byte) {
 	require.NoError(t, err, "ptytest: SendKey failed")
 }
 
-// WaitFor blocks until the accumulated terminal output (from the current scan
-// position) matches the given regexp pattern, or the default timeout expires.
-// On timeout, the test is failed with diagnostic output.
-// Returns the matched output.
+// WaitFor calls [Console.WaitForTimeout] with the default timeout.
 func (c *Console) WaitFor(t *testing.T, pattern string) string {
 	t.Helper()
 
 	return c.WaitForTimeout(t, pattern, c.opts.timeout)
 }
 
-// WaitForTimeout is like WaitFor but with an explicit timeout.
+// WaitForTimeout waits for a regular expression match in the terminal output
+// from the current scan position. It returns the ANSI-stripped text through
+// the match and advances the scan position. On timeout, it fails the test
+// with diagnostics.
+//
+// If it detects command exit before finding a match, it drains the PTY and
+// checks again. A descendant that keeps the PTY open can make the drain
+// outlast the timeout.
 func (c *Console) WaitForTimeout(t *testing.T, pattern string, timeout time.Duration) string {
 	t.Helper()
 
@@ -881,16 +922,21 @@ func (c *Console) Close(t *testing.T) {
 	}
 
 	select {
-	case <-c.done:
-		// Process already exited.
-		t.Logf("ptytest: process %d exited gracefully after PTY close", c.cmd.Process.Pid)
+	case err := <-c.done:
+		if err != nil {
+			t.Logf("ptytest: process %d exited after PTY close: %v", c.cmd.Process.Pid, err)
+		} else {
+			t.Logf("ptytest: process %d exited gracefully after PTY close", c.cmd.Process.Pid)
+		}
 	case <-time.After(5 * time.Second):
 		// Force kill.
 		t.Logf("ptytest: killing launcher process %d (command pid %d did not exit after PTY close)",
 			c.cmd.Process.Pid, c.Pid())
 		c.logProcessDiagnostics(t)
 		_ = c.cmd.Process.Kill()
-		<-c.done
+		if err := <-c.done; err != nil {
+			t.Logf("ptytest: wait for process %d after kill returned: %v", c.cmd.Process.Pid, err)
+		}
 	}
 }
 
