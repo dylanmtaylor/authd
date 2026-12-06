@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"github.com/canonical/authd/internal/services/errmessages"
 	"github.com/canonical/authd/internal/services/pam"
 	"github.com/canonical/authd/internal/services/permissions"
+	"github.com/canonical/authd/internal/systemd"
 	"github.com/canonical/authd/internal/testutils"
 	"github.com/canonical/authd/internal/testutils/golden"
 	"github.com/canonical/authd/internal/users"
@@ -31,7 +34,9 @@ import (
 	"github.com/canonical/authd/log"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -70,10 +75,12 @@ var (
 func TestNewService(t *testing.T) {
 	t.Parallel()
 
-	m, err := users.NewManager(users.DefaultConfig, t.TempDir())
+	m, err := users.NewManager(users.DefaultConfig, t.TempDir(),
+		users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
 	require.NoError(t, err, "Setup: could not create user manager")
+	t.Cleanup(func() { _ = m.Stop() })
 
-	service := pam.NewService(context.Background(), m, globalBrokerManager, pam.DefaultConfig)
+	service := pam.NewService(context.Background(), m, globalBrokerManager, rootPermissionManager(), pam.DefaultConfig)
 
 	brokers, err := service.AvailableBrokers(context.Background(), &authd.Empty{})
 	require.NoError(t, err, "can’t create the service directly")
@@ -152,7 +159,8 @@ func TestGetBroker(t *testing.T) {
 			err = db.Z_ForTests_CreateDBFromYAMLReader(bytes.NewBuffer(d), dbDir)
 			require.NoError(t, err, "Setup: could not create database from testdata")
 
-			m, err := users.NewManager(users.DefaultConfig, dbDir)
+			m, err := users.NewManager(users.DefaultConfig, dbDir,
+				users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
 			require.NoError(t, err, "Setup: could not create user manager")
 			t.Cleanup(func() { _ = m.Stop() })
 
@@ -211,7 +219,8 @@ func TestSelectBroker(t *testing.T) {
 				require.NoError(t, err, "Setup: could not create database from testdata")
 			}
 
-			m, err := users.NewManager(users.DefaultConfig, cacheDir)
+			m, err := users.NewManager(users.DefaultConfig, cacheDir,
+				users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
 			require.NoError(t, err, "Setup: could not create user manager")
 			t.Cleanup(func() { _ = m.Stop() })
 
@@ -463,6 +472,7 @@ func TestIsAuthenticated(t *testing.T) {
 			}
 
 			managerOpts := []users.Option{
+				users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)),
 				users.WithIDGenerator(&users.IDGeneratorMock{
 					UIDsToGenerate: []uint32{1111},
 					GIDsToGenerate: []uint32{22222, 33333, 44444},
@@ -568,12 +578,15 @@ func TestConfigWarnOnUnknownServices(t *testing.T) {
 	pamDDirAlt := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(pamDDirAlt, "sshd"), []byte{}, 0600),
 		"Setup: could not create PAM service file")
+	require.NoError(t, os.Mkdir(filepath.Join(pamDDir, "a-directory"), 0700),
+		"Setup: could not create a directory with a PAM service name")
 
 	cfg := pam.Config{
 		BruteForceMitigationConfig: pam.DefaultConfig.BruteForceMitigationConfig,
 		Services: map[string]pam.BruteForceOverride{
 			"sshd":        {},
 			"no-such-app": {},
+			"a-directory": {},
 		},
 	}
 
@@ -585,8 +598,10 @@ func TestConfigWarnOnUnknownServices(t *testing.T) {
 
 	cfg.WarnOnUnknownServices(context.Background(), []string{pamDDir, pamDDirAlt})
 
-	require.Len(t, warnings, 1, "Expected exactly one warning for the missing service")
-	require.Contains(t, warnings[0], `"no-such-app"`, "Warning should mention the missing service name")
+	require.Len(t, warnings, 2, "Expected a warning for the missing service and for the directory")
+	warningsText := strings.Join(warnings, "\n")
+	require.Contains(t, warningsText, `"no-such-app"`, "Warning should mention the missing service name")
+	require.Contains(t, warningsText, `"a-directory"`, "Warning should mention the directory")
 }
 
 func TestIsAuthenticated_FailDelay_PerService(t *testing.T) {
@@ -781,6 +796,7 @@ func TestIDGeneration(t *testing.T) {
 			t.Parallel()
 
 			managerOpts := []users.Option{
+				users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)),
 				users.WithIDGenerator(&users.IDGeneratorMock{
 					UIDsToGenerate: []uint32{1111},
 					GIDsToGenerate: []uint32{22222},
@@ -882,33 +898,76 @@ func initBrokers() (brokerConfigPath string, cleanup func(), err error) {
 
 // newPAMClient returns a new GRPC PAM client for tests connected to brokerManager with the given database.
 // If the one passed is nil, this function will create the database and close it upon test teardown.
-func newPamClient(t *testing.T, m *users.Manager, brokerManager *brokers.Manager) (client authd.PAMClient) {
+func newPamClient(t *testing.T, m *users.Manager, brokerManager *brokers.Manager) authd.PAMClient {
 	t.Helper()
 	return newPamClientWithConfig(t, m, brokerManager, pam.DefaultConfig)
 }
 
-func newPamClientWithConfig(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, cfg pam.Config) (client authd.PAMClient) {
+func newPamClientWithConfig(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, cfg pam.Config) authd.PAMClient {
+	t.Helper()
+	conn, _ := newPamServerForTests(t, m, brokerManager, cfg)
+	return authd.NewPAMClient(conn)
+}
+
+// newPamServerForTests starts a new PAM service and returns a connection to it
+// and the socket path it listens on.
+func newPamServerForTests(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, cfg pam.Config) (conn *grpc.ClientConn, socketPath string) {
+	t.Helper()
+	return newPamServerWithConnectionHandler(t, m, brokerManager, cfg, nil)
+}
+
+// newPamServerWithConnectionHandler is like newPamServerForTests, but also calls
+// connectionClosed once the service handled the closure of a client connection.
+func newPamServerWithConnectionHandler(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, cfg pam.Config, connectionClosed func()) (conn *grpc.ClientConn, socketPath string) {
+	t.Helper()
+	return newPamServerWithPermissions(t, m, brokerManager, rootPermissionManager(), cfg, connectionClosed)
+}
+
+// rootPermissionManager returns a permission manager that considers the current user as root,
+// so that the tests can make requests about any user.
+func rootPermissionManager() *permissions.Manager {
+	pm := permissions.New(permissions.Z_ForTests_WithCurrentUserAsRoot())
+	return &pm
+}
+
+func newPamClientWithPermissions(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, pm *permissions.Manager, cfg pam.Config) authd.PAMClient {
+	t.Helper()
+	conn, _ := newPamServerWithPermissions(t, m, brokerManager, pm, cfg, nil)
+	return authd.NewPAMClient(conn)
+}
+
+// newPamServerWithPermissions is like [newPamServerWithConnectionHandler], but uses the given permission manager.
+func newPamServerWithPermissions(t *testing.T, m *users.Manager, brokerManager *brokers.Manager, pm *permissions.Manager, cfg pam.Config, connectionClosed func()) (conn *grpc.ClientConn, socketPath string) {
 	t.Helper()
 
 	// socket path is limited in length.
 	tmpDir, err := os.MkdirTemp("", "authd-socket-dir")
 	require.NoError(t, err, "Setup: could not setup temporary socket dir path")
 	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
-	socketPath := filepath.Join(tmpDir, "authd.sock")
+	socketPath = filepath.Join(tmpDir, "authd.sock")
 
 	lis, err := net.Listen("unix", socketPath)
 	require.NoError(t, err, "Setup: could not create unix socket")
 
 	if m == nil {
-		m, err = users.NewManager(users.DefaultConfig, t.TempDir())
+		m, err = users.NewManager(users.DefaultConfig, t.TempDir(),
+			users.WithPreAuthStore(systemd.Z_ForTests_NewDescriptorStore(t)))
 		require.NoError(t, err, "Setup: could not create user manager")
 		t.Cleanup(func() { _ = m.Stop() })
 	}
 
-	service := pam.NewService(context.Background(), m, brokerManager, cfg)
+	pamService := pam.NewService(context.Background(), m, brokerManager, pm, cfg)
 
-	grpcServer := grpc.NewServer(permissions.WithUnixPeerCreds(), grpc.ChainUnaryInterceptor(errmessages.RedactErrorInterceptor))
-	authd.RegisterPAMServer(grpcServer, service)
+	grpcServer := grpc.NewServer(
+		permissions.WithUnixPeerCreds(),
+		grpc.StatsHandler(permissions.NewConnectionTracker(func(connectionID string) {
+			pamService.EndSessionsForConnection(connectionID)
+			if connectionClosed != nil {
+				connectionClosed()
+			}
+		})),
+		grpc.ChainUnaryInterceptor(errmessages.RedactErrorInterceptor))
+	authd.RegisterPAMServer(grpcServer, pamService)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -919,12 +978,21 @@ func newPamClientWithConfig(t *testing.T, m *users.Manager, brokerManager *broke
 		<-done
 	})
 
+	conn = dialPamServer(t, socketPath)
+
+	return conn, socketPath
+}
+
+// dialPamServer connects to the PAM service listening at the given socket path.
+func dialPamServer(t *testing.T, socketPath string) *grpc.ClientConn {
+	t.Helper()
+
 	conn, err := grpc.NewClient("unix://"+socketPath, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(errmessages.FormatErrorMessage))
 	require.NoError(t, err, "Setup: Could not connect to gRPC server")
 
 	t.Cleanup(func() { _ = conn.Close() }) // We don't care about the error on cleanup
 
-	return authd.NewPAMClient(conn)
+	return conn
 }
 
 // getMockBrokerGeneratedID returns the generated ID for the mock broker.
@@ -999,6 +1067,397 @@ func setupGlobalBrokerMock() (cleanup func(), err error) {
 	return cleanup, nil
 }
 
+func TestUserRequestsAreOnlyAllowedToRootOrTheUser(t *testing.T) {
+	currentUser, err := user.Current()
+	require.NoError(t, err, "Setup: could not get the current user")
+	if _, err := user.LookupId(currentUser.Uid); err != nil {
+		t.Skipf("Setup: current user %s can't be resolved: %v", currentUser.Uid, err)
+	}
+	currentUID, err := strconv.ParseUint(currentUser.Uid, 10, 32)
+	require.NoError(t, err, "Setup: could not parse the current user UID")
+
+	const (
+		authdUser      = "authd-user@example.com"
+		otherAuthdUser = "other-authd-user@example.com"
+	)
+
+	// The same error is returned for any other user, so that it does not
+	// reveal whether the user exists.
+	const deniedError = "permission denied: only root can perform this operation for other users"
+
+	tests := map[string]struct {
+		username string
+		// shadowCurrentUser adds an authd user with the name of the current
+		// user, but with another UID.
+		shadowCurrentUser bool
+		// cachedBroker caches the broker for the user before the requests.
+		cachedBroker bool
+
+		wantBroker string
+		wantDenied bool
+	}{
+		"Allowed_for_the_user_itself":                 {username: currentUser.Username, wantBroker: brokers.LocalBrokerName},
+		"Allowed_for_the_user_itself_in_another_case": {username: strings.ToUpper(currentUser.Username), wantBroker: brokers.LocalBrokerName},
+		"Allowed_for_an_authd_user_itself":            {username: authdUser, wantBroker: mockBrokerGeneratedID},
+
+		"Denied_for_an_existing_user":                        {username: "root", wantDenied: true},
+		"Denied_for_a_non_existing_user":                     {username: "no-such-user@example.com", wantDenied: true},
+		"Denied_for_another_authd_user":                      {username: otherAuthdUser, wantDenied: true},
+		"Denied_for_another_authd_user_with_a_cached_broker": {username: otherAuthdUser, cachedBroker: true, wantDenied: true},
+		"Denied_for_an_authd_user_with_the_name_of_the_user": {username: currentUser.Username, shadowCurrentUser: true, wantDenied: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if tc.wantDenied && !tc.shadowCurrentUser && tc.username != "root" &&
+				strings.EqualFold(tc.username, currentUser.Username) {
+				t.Skip("The current user is the user that should be denied")
+			}
+			if !tc.wantDenied && currentUID == 0 {
+				t.Skip("Requests about root are always denied")
+			}
+
+			dbUsers := []struct {
+				name string
+				uid  uint64
+			}{
+				{authdUser, currentUID},
+				{otherAuthdUser, currentUID + 1},
+			}
+			if tc.shadowCurrentUser {
+				dbUsers = append(dbUsers, struct {
+					name string
+					uid  uint64
+				}{currentUser.Username, currentUID + 2})
+			}
+			var dbYAML strings.Builder
+			dbYAML.WriteString("users:\n")
+			for i, u := range dbUsers {
+				fmt.Fprintf(&dbYAML, "    - name: %s\n      uid: %d\n      gid: %d\n      broker_id: %s\n",
+					u.name, u.uid, 55550+i, mockBrokerGeneratedID)
+			}
+			dbYAML.WriteString("groups:\n")
+			for i := range dbUsers {
+				fmt.Fprintf(&dbYAML, "    - name: group%d\n      gid: %d\n      ugid: group%d\n", i, 55550+i, i)
+			}
+
+			dbDir := t.TempDir()
+			err := db.Z_ForTests_CreateDBFromYAMLReader(strings.NewReader(dbYAML.String()), dbDir)
+			require.NoError(t, err, "Setup: could not create database")
+			m, err := users.NewManager(users.DefaultConfig, dbDir)
+			require.NoError(t, err, "Setup: could not create user manager")
+			t.Cleanup(func() { _ = m.Stop() })
+
+			brokerManager := globalBrokerManager
+			if tc.cachedBroker {
+				require.NoError(t, brokerManager.SetBroker(mockBrokerGeneratedID, tc.username),
+					"Setup: could not cache the broker for the user")
+			}
+
+			pm := permissions.New(permissions.Z_ForTests_WithRootUID(math.MaxUint32 - 1))
+			client := newPamClientWithPermissions(t, m, brokerManager, &pm, pam.DefaultConfig)
+
+			gbResp, err := client.GetBroker(context.Background(), &authd.GBRequest{Username: tc.username})
+			if tc.wantDenied {
+				require.EqualError(t, err, deniedError, "GetBroker should be denied")
+			} else {
+				require.NoError(t, err, "GetBroker should be allowed")
+				require.Equal(t, tc.wantBroker, gbResp.GetBroker(), "GetBroker should return the broker of the user")
+			}
+
+			sbResp, err := client.SelectBroker(context.Background(), &authd.SBRequest{
+				BrokerId: mockBrokerGeneratedID,
+				Username: tc.username,
+				Mode:     authd.SessionMode_LOGIN,
+			})
+			if tc.wantDenied {
+				require.EqualError(t, err, deniedError, "SelectBroker should be denied")
+				return
+			}
+			require.NoError(t, err, "SelectBroker should be allowed")
+			require.NotEmpty(t, sbResp.GetSessionId(), "SelectBroker should start a session")
+
+			_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sbResp.GetSessionId()})
+			require.NoError(t, err, "EndSession should be allowed")
+		})
+	}
+}
+
+func TestPAMServiceName(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		service string
+
+		want string
+	}{
+		"Known_service":                  {service: "sshd", want: "sshd"},
+		"Known_service_in_another_case":  {service: "SSHD", want: "sshd"},
+		"Known_service_from_a_path":      {service: "/usr/sbin/sshd", want: "sshd"},
+		"Known_service_from_another_dir": {service: "login", want: "login"},
+
+		"Unknown_service_uses_the_default_one":     {service: "no-such-service", want: "other"},
+		"Empty_service_uses_the_default_one":       {service: "", want: "other"},
+		"Directory_uses_the_default_one":           {service: "a-directory", want: "other"},
+		"Parent_directory_uses_the_default_one":    {service: "..", want: "other"},
+		"Path_to_a_directory_uses_the_default_one": {service: "sshd/", want: "other"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, tc.want, pam.PAMServiceName(tc.service))
+		})
+	}
+}
+
+func TestIsAuthenticated_FailDelay_UnknownServiceUsesDefaultService(t *testing.T) {
+	t.Parallel()
+
+	overrideDelay := 200 * time.Millisecond
+	cfg := pam.Config{
+		BruteForceMitigationConfig: pam.BruteForceMitigationConfig{
+			AuthFailDelayThreshold: 0,
+			AuthFailDelay:          0,
+			AuthFailResetWindow:    15 * time.Minute,
+		},
+		Services: map[string]pam.BruteForceOverride{
+			"other": {
+				AuthFailDelayThreshold: new(int),
+				AuthFailDelay:          &overrideDelay,
+			},
+		},
+	}
+	client := newPamClientWithConfig(t, nil, globalBrokerManager, cfg)
+
+	sessionID := startSessionWithService(t, client, "ia_denied@example.com", "no-such-service")
+	start := time.Now()
+	_, err := client.IsAuthenticated(context.Background(), &authd.IARequest{
+		SessionId:          sessionID,
+		AuthenticationData: &authd.IARequest_AuthenticationData{},
+	})
+	require.NoError(t, err, "IsAuthenticated should not return an error")
+	require.GreaterOrEqual(t, time.Since(start), overrideDelay,
+		"a service without PAM configuration should use the settings of the default service")
+}
+
+func TestSessionIsOnlyUsableByItsCreator(t *testing.T) {
+	conn, socketPath := newPamServerForTests(t, nil, globalBrokerManager, pam.DefaultConfig)
+	client := authd.NewPAMClient(conn)
+
+	sessionID := startSession(t, client, "user@example.com")
+
+	// Do not use the error formatting interceptor, so that the gRPC status is preserved.
+	otherConn, err := grpc.NewClient("unix://"+socketPath, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err, "Setup: could not connect another client")
+	t.Cleanup(func() { _ = otherConn.Close() })
+	otherClient := authd.NewPAMClient(otherConn)
+
+	gamReq := func() *authd.GAMRequest {
+		return &authd.GAMRequest{SessionId: sessionID, SupportedUiLayouts: []*authd.UILayout{requiredEntry}}
+	}
+
+	_, err = client.GetAuthenticationModes(context.Background(), gamReq())
+	require.NoError(t, err, "The session creator should be allowed to use the session")
+
+	tests := map[string]func() error{
+		"GetAuthenticationModes": func() error {
+			_, err := otherClient.GetAuthenticationModes(context.Background(), gamReq())
+			return err
+		},
+		"SelectAuthenticationMode": func() error {
+			_, err := otherClient.SelectAuthenticationMode(context.Background(), &authd.SAMRequest{
+				SessionId:            sessionID,
+				AuthenticationModeId: "mode-id",
+			})
+			return err
+		},
+		"IsAuthenticated": func() error {
+			_, err := otherClient.IsAuthenticated(context.Background(), &authd.IARequest{
+				SessionId:          sessionID,
+				AuthenticationData: &authd.IARequest_AuthenticationData{},
+			})
+			return err
+		},
+		"EndSession": func() error {
+			_, err := otherClient.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+			return err
+		},
+	}
+	for name, call := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.Error(t, err, "Another client should not be allowed to use the session")
+			require.Equal(t, codes.PermissionDenied, status.Code(err))
+		})
+	}
+
+	_, err = client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err, "The session creator should still be able to end its session")
+}
+
+func TestSessionEndsWhenTheClientDisconnects(t *testing.T) {
+	conn, _ := newPamServerForTests(t, nil, globalBrokerManager, pam.DefaultConfig)
+	client := authd.NewPAMClient(conn)
+
+	sessionID := startSession(t, client, "user@example.com")
+	_, err := client.GetAuthenticationModes(context.Background(), &authd.GAMRequest{
+		SessionId:          sessionID,
+		SupportedUiLayouts: []*authd.UILayout{requiredEntry},
+	})
+	require.NoError(t, err, "The session should be active while the client is connected")
+
+	require.NoError(t, conn.Close(), "Closing the client connection should not fail")
+
+	require.Eventually(t, func() bool {
+		_, err := globalBrokerManager.BrokerFromSessionID(sessionID)
+		return err != nil
+	}, 5*time.Second, 10*time.Millisecond, "The session should be ended when its client disconnects")
+}
+
+func TestSessionEndsWhenTheClientDisconnectsDuringItsCreation(t *testing.T) {
+	connectionClosed := make(chan struct{})
+	conn, _ := newPamServerWithConnectionHandler(t, nil, globalBrokerManager, pam.DefaultConfig,
+		func() { close(connectionClosed) })
+	client := authd.NewPAMClient(conn)
+
+	username := t.Name() + testutils.IDSeparator + "user@example.com"
+	// The broker receives the normalized username.
+	brokerUsername := strings.ToLower(username)
+	brokerSessionID := testutils.GenerateSessionID(brokerUsername)
+	sessionID := mockBrokerGeneratedID + "-" + brokerSessionID
+
+	newSession := testutils.BlockBrokerMockCall(brokerUsername)
+	t.Cleanup(newSession.Release)
+	sessionEnded := testutils.WatchBrokerMockEndSession(brokerSessionID)
+
+	selectBrokerDone := make(chan error, 1)
+	go func() {
+		_, err := client.SelectBroker(context.Background(), &authd.SBRequest{
+			BrokerId: mockBrokerGeneratedID,
+			Username: username,
+			Mode:     authd.SessionMode_LOGIN,
+		})
+		selectBrokerDone <- err
+	}()
+
+	select {
+	case <-newSession.Started():
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "The broker did not receive the NewSession call")
+	}
+
+	require.NoError(t, conn.Close(), "Closing the client connection should not fail")
+
+	select {
+	case <-connectionClosed:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "The closure of the client connection was not handled")
+	}
+
+	newSession.Release()
+	require.Error(t, <-selectBrokerDone, "SelectBroker should fail once the client went away")
+
+	select {
+	case <-sessionEnded:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "The broker should be asked to end the late session")
+	}
+
+	_, err := globalBrokerManager.BrokerFromSessionID(sessionID)
+	require.Error(t, err, "The late session should not be kept by the manager")
+}
+
+func TestSessionsEndWhenTheClientDisconnectsWhileEndingOne(t *testing.T) {
+	conn, _ := newPamServerForTests(t, nil, globalBrokerManager, pam.DefaultConfig)
+	client := authd.NewPAMClient(conn)
+
+	stalledID := startSession(t, client, "stalled@example.com")
+	otherID := startSession(t, client, "other@example.com")
+
+	stalledBrokerID := strings.TrimPrefix(stalledID, mockBrokerGeneratedID+"-")
+	otherBrokerID := strings.TrimPrefix(otherID, mockBrokerGeneratedID+"-")
+
+	endSession := testutils.BlockBrokerMockCall(stalledBrokerID)
+	t.Cleanup(endSession.Release)
+	otherEnded := testutils.WatchBrokerMockEndSession(otherBrokerID)
+
+	go func() {
+		_, _ = client.EndSession(context.Background(), &authd.ESRequest{SessionId: stalledID})
+	}()
+
+	select {
+	case <-endSession.Started():
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "The broker did not receive the EndSession call")
+	}
+
+	require.NoError(t, conn.Close(), "Closing the client connection should not fail")
+
+	select {
+	case <-otherEnded:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "The other sessions of the connection should be ended while the broker is busy ending one")
+	}
+
+	_, err := globalBrokerManager.BrokerFromSessionID(otherID)
+	require.Error(t, err, "The other sessions of the connection should be forgotten")
+}
+
+func TestIsAuthenticated_FailDelay_SessionEndedDuringAuthentication(t *testing.T) {
+	t.Parallel()
+
+	delay := 200 * time.Millisecond
+	cfg := pam.Config{
+		BruteForceMitigationConfig: pam.BruteForceMitigationConfig{
+			AuthFailDelayThreshold: 1,
+			AuthFailDelay:          delay,
+			AuthFailResetWindow:    time.Hour,
+		},
+	}
+	client := newPamClientWithConfig(t, nil, globalBrokerManager, cfg)
+
+	sessionID := startSession(t, client, "ia_denied@example.com")
+	isAuthenticated := testutils.BlockBrokerMockIsAuthenticated(
+		strings.TrimPrefix(sessionID, mockBrokerGeneratedID+"-"))
+	t.Cleanup(isAuthenticated.Release)
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := client.IsAuthenticated(context.Background(), &authd.IARequest{
+			SessionId:          sessionID,
+			AuthenticationData: &authd.IARequest_AuthenticationData{},
+		})
+		if err == nil && resp.GetAccess() != auth.Denied {
+			err = fmt.Errorf("unexpected access %q", resp.GetAccess())
+		}
+		done <- err
+	}()
+
+	select {
+	case <-isAuthenticated.Started():
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "The broker did not receive the IsAuthenticated call")
+	}
+
+	// The session is ended while the broker is still checking the authentication.
+	_, err := client.EndSession(context.Background(), &authd.ESRequest{SessionId: sessionID})
+	require.NoError(t, err, "EndSession should not return an error")
+
+	isAuthenticated.Release()
+	require.NoError(t, <-done, "The authentication should be denied")
+
+	// The denial must still count against the user, so the next one is delayed.
+	sessionID = startSession(t, client, "ia_denied@example.com")
+	start := time.Now()
+	_, err = client.IsAuthenticated(context.Background(), &authd.IARequest{
+		SessionId:          sessionID,
+		AuthenticationData: &authd.IARequest_AuthenticationData{},
+	})
+	require.NoError(t, err, "IsAuthenticated should not return an error")
+	require.GreaterOrEqual(t, time.Since(start), delay,
+		"A denial should count against the user even if its session was ended meanwhile")
+}
+
 func TestMain(m *testing.M) {
 	log.SetLevel(log.DebugLevel)
 
@@ -1012,6 +1471,12 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	defer cleanup()
+
+	restorePAMDDirs := pam.SetPAMDDirsForTests([]string{
+		filepath.Join("testdata", "pam.d"),
+		filepath.Join("testdata", "lib-pam.d"),
+	})
+	defer restorePAMDDirs()
 
 	m.Run()
 }

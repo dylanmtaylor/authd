@@ -10,7 +10,7 @@ else ifeq ($(DEB_DISTRIBUTION),resolute)
 # Keep the patched PPA build as the lower bound until the PPA catches up with
 # the archive SRU. Newer archive versions are also compatible on Resolute.
 GNOME_SHELL_PATCHED_VERSION := 50.1-0ubuntu1.2+authd1~26.04.1
-else ifeq ($(DEB_DISTRIBUTION),stonking)
+else ifeq ($(DEB_DISTRIBUTION),$(filter $(DEB_DISTRIBUTION),stonking tenacious))
 GNOME_SHELL_PATCHED_VERSION := 51~beta-0ubuntu1
 else
 $(error Unsupported distribution "$(DEB_DISTRIBUTION)" for gnome-shell dependency)
@@ -73,6 +73,13 @@ export BUILT_PAM_LIBS_PATH := obj-$(DEB_HOST_GNU_TYPE)/src/$(AUTHD_GO_PACKAGE)/p
 %:
 	# --without=single-binary can be removed with dh 15.
 	dh $@ --buildsystem=golang --with=golang,apport --without=single-binary
+
+ifeq ($(DEB_DISTRIBUTION),noble)
+# systemd 255 refuses to start the socket if authd's fd store is pinned.
+override_dh_installsystemd:
+	dh_installsystemd --no-stop-on-upgrade authd.socket
+	dh_installsystemd authd.service
+endif
 
 override_dh_gencontrol:
 	dh_gencontrol -- -Vauthd:gnome-shell-breaks="$(GNOME_SHELL_BREAKS)"

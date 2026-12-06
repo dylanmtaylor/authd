@@ -500,8 +500,8 @@ snapcraft pack
 2. Install the new snaps:
 
     ```shell
-    sudo snap install --dangerous "$(ls -t ~/projects/authd-oidc-brokers/authd-msentraid*.snap | head -n1)"
-    sudo snap install --dangerous "$(ls -t ~/projects/authd-oidc-brokers/authd-google*.snap | head -n1)"
+    sudo snap install --dangerous "$(ls -t ~/projects/brokers/authd-msentraid*.snap | head -n1)"
+    sudo snap install --dangerous "$(ls -t ~/projects/brokers/authd-google*.snap | head -n1)"
     ```
 
 3. Configure the msentraid broker. You can find the issuer ID and client ID in
@@ -827,6 +827,10 @@ After publishing a new release, the `stable-docs` branch should contain the same
    ```shell
    git push --force-with-lease origin stable-docs
    ```
+
+### Check the documentation links
+
+On `main`, check that the repository's links to the documentation site point at the released version (`stable-docs`), and change any that still point at `edge-docs`. Deliberate edge links, such as the README badge, stay as they are.
 
 ### Upload the source package to the Ubuntu archive
 
